@@ -99,6 +99,7 @@ else
     ]
     if host_machine.system() == 'darwin'
         feature_test_macros += '-D_DARWIN_C_SOURCE'
+        add_languages('objc')
     endif
 endif
 
