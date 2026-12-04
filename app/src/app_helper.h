@@ -72,6 +72,12 @@ sc_app_helper_command_for_key(const SDL_KeyboardEvent *event, uint16_t mod);
 void
 sc_app_helper_handle_event(SDL_Window *window, const SDL_Event *event);
 
+// Print "[scrcpy-app] scid XXXXXXXX", the id of this run's server on the
+// device (scid=XXXXXXXX in its command line): over TCP, the server may not
+// see the client close its sockets, and keeps running; Scrcpy.app ends it
+void
+sc_app_helper_print_scid(uint32_t scid);
+
 // Print "[scrcpy-app] <request>" and flush
 void
 sc_app_helper_print(const char *request);

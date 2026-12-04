@@ -48,6 +48,10 @@
 # include "v4l2_sink.h"
 #endif
 #include "video_regulator.h"
+#ifdef __APPLE__
+# include "app_helper.h"
+# include "util/macos_app_helper.h"
+#endif
 
 #define SC_BACKPRESSURE_THRESHOLD 8 // in-flight frames in video regulator
 
@@ -424,6 +428,11 @@ scrcpy(struct scrcpy_options *options) {
     struct sc_acksync *acksync = NULL;
 
     uint32_t scid = scrcpy_generate_scid();
+#ifdef __APPLE__
+    if (sc_macos_app_helper_enabled()) {
+        sc_app_helper_print_scid(scid);
+    }
+#endif
 
     struct sc_server_params params = {
         .scid = scid,

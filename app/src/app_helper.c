@@ -1,5 +1,6 @@
 #include "app_helper.h"
 
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -411,6 +412,12 @@ sc_app_helper_handle_event(SDL_Window *window, const SDL_Event *event) {
         sc_app_helper_print(now ? "fullscreen on" : "fullscreen off");
     }
     print_frame(window);
+}
+
+void
+sc_app_helper_print_scid(uint32_t scid) {
+    printf("[scrcpy-app] scid %08" PRIx32 "\n", scid);
+    fflush(stdout);
 }
 
 void
