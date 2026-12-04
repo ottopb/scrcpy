@@ -4,6 +4,9 @@
 #include <stdlib.h>
 
 #include "util/log.h"
+#ifdef __APPLE__
+# include "util/macos_app_helper.h"
+#endif
 
 SDL_Window *
 sc_sdl_create_window(const char *title, int64_t x, int64_t y, int64_t width,
@@ -34,6 +37,15 @@ sc_sdl_create_window(const char *title, int64_t x, int64_t y, int64_t width,
 
     window = SDL_CreateWindowWithProperties(props);
     SDL_DestroyProperties(props);
+#ifdef __APPLE__
+    // With SDL_HINT_MAC_BACKGROUND_APP (see sdl_hints.c), SDL leaves the
+    // activation policy of an unbundled executable at "prohibited", whose
+    // window cannot become key
+    if (window && sc_macos_app_helper_enabled()
+            && !sc_macos_app_helper_init()) {
+        LOGW("Could not set accessory activation policy");
+    }
+#endif
     return window;
 }
 

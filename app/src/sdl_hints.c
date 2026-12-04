@@ -1,6 +1,9 @@
 #include "sdl_hints.h"
 
 #include "util/log.h"
+#ifdef __APPLE__
+# include "util/macos_app_helper.h"
+#endif
 
 void
 sc_sdl_set_hints(const char *render_driver, bool disable_screensaver) {
@@ -34,6 +37,16 @@ sc_sdl_set_hints(const char *render_driver, bool disable_screensaver) {
     if (!SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0")) {
         LOGW("Could not disable minimize on focus loss");
     }
+
+#ifdef __APPLE__
+    // Run as a helper of Scrcpy.app: do not let SDL make scrcpy a regular app
+    // (its own Dock icon, Cmd+Tab entry and menu bar). The window turns the
+    // app into an accessory app once it is created (see util/sdl.c).
+    if (sc_macos_app_helper_enabled()
+            && !SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1")) {
+        LOGW("Could not set background app");
+    }
+#endif
 
     if (!SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1")) {
         LOGW("Could not allow joystick background events");
