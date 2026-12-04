@@ -13,6 +13,9 @@
 #include "shortcut_mod.h"
 #include "util/log.h"
 #include "util/sdl.h"
+#ifdef __APPLE__
+# include "util/macos_app_helper.h"
+#endif
 
 void
 sc_input_manager_init(struct sc_input_manager *im,
@@ -35,6 +38,14 @@ sc_input_manager_init(struct sc_input_manager *im,
     im->clipboard_autosync = params->clipboard_autosync;
 
     im->sdl_shortcut_mods = sc_shortcut_mods_to_sdl(params->shortcut_mods);
+#ifdef __APPLE__
+    im->app_helper = sc_macos_app_helper_enabled();
+    if (im->app_helper) {
+        sc_app_helper_start(im);
+    }
+#else
+    im->app_helper = false;
+#endif
 
     im->vfinger_down = false;
     im->vfinger_invert_x = false;
@@ -459,6 +470,17 @@ sc_input_manager_process_key(struct sc_input_manager *im,
             }
             return;
     }
+
+#ifdef __APPLE__
+    enum sc_app_command command = im->app_helper
+        ? sc_app_helper_command_for_key(event, mod) : SC_APP_COMMAND_NONE;
+    if (command != SC_APP_COMMAND_NONE) {
+        if (down && !repeat) {
+            sc_app_helper_run(im, command);
+        }
+        return;
+    }
+#endif
 
     if (is_shortcut) {
         enum sc_action action = down ? SC_ACTION_DOWN : SC_ACTION_UP;
@@ -1166,6 +1188,11 @@ sc_input_manager_on_device_disconnected(struct sc_input_manager *im) {
 void
 sc_input_manager_handle_event(struct sc_input_manager *im,
                               const SDL_Event *event) {
+#ifdef __APPLE__
+    if (im->app_helper) {
+        sc_app_helper_handle_event(im->screen->window, event);
+    }
+#endif
     switch (event->type) {
         case SDL_EVENT_TEXT_INPUT:
             sc_input_manager_process_text_input(im, &event->text);
@@ -1208,3 +1235,67 @@ sc_input_manager_handle_event(struct sc_input_manager *im,
             break;
     }
 }
+
+#ifdef __APPLE__
+static void
+press(struct sc_input_manager *im,
+      void (*action)(struct sc_input_manager *, enum sc_action)) {
+    action(im, SC_ACTION_DOWN);
+    action(im, SC_ACTION_UP);
+}
+
+void
+sc_input_manager_run_app_command(struct sc_input_manager *im,
+                                 enum sc_app_command command) {
+    // The device actions, under the conditions of their shortcuts
+    if (!im->controller || im->camera || !im->kp || im->screen->paused
+            || im->disconnected) {
+        return;
+    }
+    switch (command) {
+        case SC_APP_COMMAND_HOME:
+            press(im, action_home);
+            return;
+        case SC_APP_COMMAND_BACK:
+            press(im, action_back);
+            return;
+        case SC_APP_COMMAND_APP_SWITCH:
+            press(im, action_app_switch);
+            return;
+        case SC_APP_COMMAND_POWER:
+            press(im, action_power);
+            return;
+        case SC_APP_COMMAND_VOLUME_UP:
+            press(im, action_volume_up);
+            return;
+        case SC_APP_COMMAND_VOLUME_DOWN:
+            press(im, action_volume_down);
+            return;
+        case SC_APP_COMMAND_ROTATE:
+            rotate_device(im);
+            return;
+        case SC_APP_COMMAND_NOTIFICATIONS:
+            expand_notification_panel(im);
+            return;
+        case SC_APP_COMMAND_PASTE:
+            if (im->legacy_paste) {
+                clipboard_paste(im);
+            } else {
+                set_device_clipboard(im, true, SC_SEQUENCE_INVALID);
+            }
+            return;
+        case SC_APP_COMMAND_COPY:
+            get_device_clipboard(im, SC_COPY_KEY_COPY);
+            return;
+        case SC_APP_COMMAND_CUT:
+            get_device_clipboard(im, SC_COPY_KEY_CUT);
+            return;
+        case SC_APP_COMMAND_SCREEN_ON:
+        case SC_APP_COMMAND_SCREEN_OFF:
+            set_display_power(im, command == SC_APP_COMMAND_SCREEN_ON);
+            return;
+        default:
+            return;
+    }
+}
+#endif

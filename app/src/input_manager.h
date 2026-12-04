@@ -32,6 +32,9 @@ struct sc_input_manager {
 
     uint16_t sdl_shortcut_mods;
 
+    // Run as a helper of Scrcpy.app (macOS, SCRCPY_APP_HELPER=1)
+    bool app_helper;
+
     bool vfinger_down;
     bool vfinger_invert_x;
     bool vfinger_invert_y;
@@ -72,5 +75,13 @@ sc_input_manager_init(struct sc_input_manager *im,
 void
 sc_input_manager_handle_event(struct sc_input_manager *im,
                               const SDL_Event *event);
+
+#ifdef __APPLE__
+# include "app_helper.h"
+// Run a device command of Scrcpy.app (see app_helper.h)
+void
+sc_input_manager_run_app_command(struct sc_input_manager *im,
+                                 enum sc_app_command command);
+#endif
 
 #endif

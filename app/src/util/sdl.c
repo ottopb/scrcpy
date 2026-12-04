@@ -41,9 +41,16 @@ sc_sdl_create_window(const char *title, int64_t x, int64_t y, int64_t width,
     // With SDL_HINT_MAC_BACKGROUND_APP (see sdl_hints.c), SDL leaves the
     // activation policy of an unbundled executable at "prohibited", whose
     // window cannot become key
-    if (window && sc_macos_app_helper_enabled()
-            && !sc_macos_app_helper_init()) {
-        LOGW("Could not set accessory activation policy");
+    if (window && sc_macos_app_helper_enabled()) {
+        if (!sc_macos_app_helper_init()) {
+            LOGW("Could not set accessory activation policy");
+        }
+        void *nswindow = SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+                                       SDL_PROP_WINDOW_COCOA_WINDOW_POINTER,
+                                       NULL);
+        if (nswindow) {
+            sc_macos_app_helper_setup_window(nswindow);
+        }
     }
 #endif
     return window;
