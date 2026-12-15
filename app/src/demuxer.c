@@ -8,6 +8,10 @@
 #include "packet_merger.h"
 #include "util/binary.h"
 #include "util/log.h"
+#ifdef __APPLE__
+# include "app_helper.h"
+# include "util/macos_app_helper.h"
+#endif
 
 #define SC_PACKET_HEADER_SIZE 12
 
@@ -312,6 +316,12 @@ run_demuxer(void *data) {
             if (!ok) {
                 break;
             }
+#ifdef __APPLE__
+            if (codec_type == AVMEDIA_TYPE_VIDEO
+                    && sc_macos_app_helper_enabled()) {
+                sc_app_helper_on_video_packet(packet->size, packet->pts);
+            }
+#endif
 
             if (must_merge_config_packet) {
                 // Prepend any config packet to the next media packet

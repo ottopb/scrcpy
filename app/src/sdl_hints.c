@@ -46,6 +46,13 @@ sc_sdl_set_hints(const char *render_driver, bool disable_screensaver) {
             && !SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1")) {
         LOGW("Could not set background app");
     }
+    // Full screen without a Space of its own, the window at the screen's
+    // frame: Scrcpy.app can show a new mirror full screen exactly over the
+    // old one, with no animation into a new Space
+    if (sc_macos_app_helper_enabled()
+            && !SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0")) {
+        LOGW("Could not disable fullscreen spaces");
+    }
 #endif
 
     if (!SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1")) {

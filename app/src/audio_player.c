@@ -3,6 +3,9 @@
 #include "util/log.h"
 #include "util/memory.h"
 #include "SDL3/SDL_hints.h"
+#ifdef __APPLE__
+# include "app_helper.h"
+#endif
 
 /** Downcast frame_sink to sc_audio_player */
 #define DOWNCAST(SINK) container_of(SINK, struct sc_audio_player, frame_sink)
@@ -42,6 +45,13 @@ static enum sc_sink_result
 sc_audio_player_frame_sink_push(struct sc_frame_sink *sink,
                                 const AVFrame *frame) {
     struct sc_audio_player *ap = DOWNCAST(sink);
+
+#ifdef __APPLE__
+    if (sc_app_helper_defers_show()) {
+        // Scrcpy.app's previous mirror plays it until this one shows
+        return SC_SINK_OK;
+    }
+#endif
 
     bool ok = sc_audio_regulator_push(&ap->audioreg, frame);
     return ok ? SC_SINK_OK : SC_SINK_KO;

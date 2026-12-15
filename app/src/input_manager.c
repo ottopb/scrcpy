@@ -1244,6 +1244,33 @@ press(struct sc_input_manager *im,
     action(im, SC_ACTION_UP);
 }
 
+bool
+sc_input_manager_release_buttons(struct sc_input_manager *im) {
+    if (!im->mouse_buttons_state) {
+        return false;
+    }
+    // Where the mouse is now, as on a release there
+    float x, y;
+    SDL_GetMouseState(&x, &y);
+    // A held Shift would send the release through the secondary bindings
+    SDL_Keymod keymod = SDL_GetModState();
+    SDL_SetModState(SDL_KMOD_NONE);
+    for (uint8_t button = SDL_BUTTON_LEFT; button <= SDL_BUTTON_X2; ++button) {
+        if (im->mouse_buttons_state & sc_mouse_button_from_sdl(button)) {
+            SDL_MouseButtonEvent event = {
+                .type = SDL_EVENT_MOUSE_BUTTON_UP,
+                .button = button,
+                .clicks = 1,
+                .x = x,
+                .y = y,
+            };
+            sc_input_manager_process_mouse_button(im, &event);
+        }
+    }
+    SDL_SetModState(keymod);
+    return true;
+}
+
 void
 sc_input_manager_run_app_command(struct sc_input_manager *im,
                                  enum sc_app_command command) {

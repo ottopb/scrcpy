@@ -260,6 +260,13 @@ static void
 sc_screen_render(struct sc_screen *screen, bool update_content_rect) {
     assert(screen->window_shown);
 
+#ifdef __APPLE__
+    if (sc_app_helper_defers_show()) {
+        // Hidden until Scrcpy.app shows it
+        return;
+    }
+#endif
+
     if (update_content_rect) {
         sc_screen_update_content_rect(screen);
     }
@@ -493,6 +500,11 @@ sc_screen_frame_sink_push(struct sc_frame_sink *sink, const AVFrame *frame) {
 
     if (previous_skipped) {
         sc_fps_counter_add_skipped_frame(&screen->fps_counter);
+#ifdef __APPLE__
+        if (screen->im.app_helper) {
+            sc_app_helper_on_frame_skipped();
+        }
+#endif
         // The SC_EVENT_NEW_FRAME triggered for the previous frame will consume
         // this new frame instead
     } else {
@@ -780,6 +792,12 @@ sc_screen_show_initial_window(struct sc_screen *screen) {
         .y = y,
     };
 
+#ifdef __APPLE__
+    bool reoriented = screen->im.app_helper
+                   && sc_app_helper_reorient(screen->content_size,
+                                             &screen->req.width,
+                                             &screen->req.height);
+#endif
     struct sc_size window_size =
         get_initial_optimal_size(screen->content_size, screen->req.width,
                                                        screen->req.height);
@@ -796,6 +814,11 @@ sc_screen_show_initial_window(struct sc_screen *screen) {
     set_aspect_ratio(screen, screen->content_size);
     sc_sdl_set_window_size(screen->window, window_size);
     sc_sdl_set_window_position(screen->window, position);
+#ifdef __APPLE__
+    if (reoriented) {
+        sc_app_helper_fit_window(screen);
+    }
+#endif
 
     if (screen->req.fullscreen) {
         sc_screen_toggle_fullscreen(screen);
@@ -806,6 +829,10 @@ sc_screen_show_initial_window(struct sc_screen *screen) {
     }
 
     screen->window_shown = true;
+#ifdef __APPLE__
+    // Scrcpy.app may show it later
+    if (!sc_app_helper_defers_show())
+#endif
     sc_sdl_show_window(screen->window);
     sc_screen_update_content_rect(screen);
 }
@@ -988,6 +1015,11 @@ sc_screen_apply_frame(struct sc_screen *screen, bool can_resize) {
     }
 
     sc_screen_render(screen, false);
+#ifdef __APPLE__
+    if (screen->im.app_helper) {
+        sc_app_helper_on_frame(screen);
+    }
+#endif
     return true;
 }
 
@@ -1233,6 +1265,13 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
             }
 
             sc_input_manager_handle_event(&screen->im, event);
+
+#ifdef __APPLE__
+            if (screen->im.app_helper) {
+                // Scrcpy.app keeps the last picture (sc_app_helper_hold())
+                return;
+            }
+#endif
 
             sc_texture_reset(&screen->tex);
             sc_screen_render(screen, true);

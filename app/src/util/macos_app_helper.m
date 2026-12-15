@@ -101,3 +101,60 @@ sc_macos_app_helper_activate_parent(void) {
         [parent activateWithOptions:NSApplicationActivateIgnoringOtherApps];
     }
 }
+
+void
+sc_macos_app_helper_activate(void) {
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    } else {
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+}
+
+void
+sc_macos_app_helper_yield_to(pid_t pid) {
+    NSRunningApplication *app =
+        [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (!app) {
+        return;
+    }
+    if (@available(macOS 14.0, *)) {
+        // As in sc_macos_app_helper_activate_parent(): the target's own
+        // activation request is refused, even after a yield
+        [NSApp yieldActivationToApplication:app];
+        [app activateWithOptions:0];
+    } else {
+        [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+    }
+}
+
+void
+sc_macos_app_helper_order_front(void *nswindow) {
+    NSWindow *window = (__bridge NSWindow *) nswindow;
+    if (!NSApp.isActive && window.level == NSMainMenuWindowLevel + 1) {
+        window.level = NSNormalWindowLevel;
+    }
+    [window orderFrontRegardless];
+}
+
+void
+sc_macos_app_helper_watch_parent(void (*on_exit)(void)) {
+    pid_t parent = getppid();
+    dispatch_queue_t queue =
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    dispatch_source_t source =
+        dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, parent,
+                               DISPATCH_PROC_EXIT, queue);
+    if (source) {
+        dispatch_source_set_event_handler(source, ^{
+            dispatch_source_cancel(source);
+            on_exit();
+        });
+        // Never released: it watches for the life of the process
+        dispatch_resume(source);
+    }
+    // It may have exited before the source watched it
+    if (!source || getppid() != parent) {
+        on_exit();
+    }
+}

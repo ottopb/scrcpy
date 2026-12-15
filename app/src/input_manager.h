@@ -82,6 +82,13 @@ sc_input_manager_handle_event(struct sc_input_manager *im,
 void
 sc_input_manager_run_app_command(struct sc_input_manager *im,
                                  enum sc_app_command command);
+
+// Release the mouse buttons still pressed on the device, before the stream
+// ends: a server that ends between a press and its release leaves the touch
+// down, and the device then takes every real touch as another finger of it.
+// Return true if any was pressed.
+bool
+sc_input_manager_release_buttons(struct sc_input_manager *im);
 #endif
 
 #endif

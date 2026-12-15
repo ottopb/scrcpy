@@ -130,10 +130,18 @@ event_loop(struct scrcpy *s, bool has_screen) {
                 LOGW("Device disconnected");
                 if (has_screen) {
                     sc_screen_handle_event(&s->screen, &event);
+#ifdef __APPLE__
+                    sc_app_helper_hold(&s->screen);
+#endif
                 }
                 return SCRCPY_EXIT_DISCONNECTED;
             case SC_EVENT_DEMUXER_ERROR:
                 LOGE("Demuxer error");
+#ifdef __APPLE__
+                if (has_screen) {
+                    sc_app_helper_hold(&s->screen);
+                }
+#endif
                 return SCRCPY_EXIT_FAILURE;
             case SC_EVENT_CONTROLLER_ERROR:
                 LOGE("Controller error");
@@ -431,6 +439,7 @@ scrcpy(struct scrcpy_options *options) {
 #ifdef __APPLE__
     if (sc_macos_app_helper_enabled()) {
         sc_app_helper_print_scid(scid);
+        sc_app_helper_watch_parent();
     }
 #endif
 

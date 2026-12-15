@@ -1,9 +1,14 @@
 #include "app_helper.h"
 
+#include <fcntl.h>
 #include <inttypes.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <SDL3/SDL.h>
 
 #include "events.h"
@@ -11,7 +16,9 @@
 #include "screen.h"
 #include "util/log.h"
 #include "util/macos_app_helper.h"
+#include "util/sdl.h"
 #include "util/thread.h"
+#include "util/tick.h"
 
 struct key_command {
     SDL_Keycode key;
@@ -82,6 +89,14 @@ static const struct line_command line_commands[] = {
     {"smaller", SC_APP_COMMAND_SMALLER},
     // The window menu's Zoom: the largest window on the screen, and back
     {"zoom", SC_APP_COMMAND_ZOOM},
+    // With SCRCPY_APP_DEFER_SHOW=1: show the window, and with "key", make it
+    // key and ask for the activation (the active app must hand it over, see
+    // "yield-to" in read_commands())
+    {"show", SC_APP_COMMAND_SHOW},
+    {"show key", SC_APP_COMMAND_SHOW_KEY},
+    // The link stalled (no packet, and adb does not answer): hold the picture
+    // as if the stream had ended
+    {"hold", SC_APP_COMMAND_HOLD},
 };
 
 static struct sc_input_manager *app_im;
@@ -94,6 +109,53 @@ static struct sc_input_manager *app_im;
 // Zoom's frame, and the one before it, to zoom back to
 static SDL_Rect zoomed;
 static SDL_Rect unzoomed;
+
+// SCRCPY_APP_DEFER_SHOW=1, until "show" (read by the audio thread too)
+static atomic_bool defer_show;
+// The first frame was uploaded to the texture
+static bool has_frame;
+
+// Once the stream ends, the picture stays for HOLD_GRACE_MS, then dims to
+// HOLD_BRIGHTNESS (of 255) over HOLD_FADE_MS
+#define HOLD_GRACE_MS 2500
+#define HOLD_FADE_MS 300
+#define HOLD_BRIGHTNESS 140
+// The last picture is kept in the file SCRCPY_APP_SNAPSHOT names (if any),
+// downscaled to this long edge (in pixels). Reading it back stalls the GPU, so
+// it is written once the picture has not changed for a second, and while it
+// keeps changing at most every SNAPSHOT_EVERY_MS
+#define SNAPSHOT_MAX 1024
+#define SNAPSHOT_EVERY_MS 5000
+static int snapshot_fd = -1;
+// Since when frames came that the snapshot does not have (0: none), and
+// whether one was written
+static uint64_t snapshot_stale_since;
+static bool snapshot_written;
+
+// The stats line's delay counts from the minimum of the last 30 s
+#define STATS_WINDOW_S 30
+
+// The counters of the stats line, from the main, decoder and demuxer threads
+static struct {
+    pthread_mutex_t mutex;
+    SDL_TimerID timer;
+    uint32_t rendered;
+    uint32_t skipped;
+    uint64_t bytes;
+    // The offsets (arrival - pts) of the second's packets, and the minimum
+    // offset of each of the last seconds with packets: the delay is the
+    // second's mean offset above the window's minimum, which follows the
+    // drift between the computer's and the device's clocks
+    sc_tick offset_sum;
+    uint32_t offset_count;
+    sc_tick second_min;
+    sc_tick mins[STATS_WINDOW_S];
+    unsigned min_count;
+    unsigned min_index;
+    sc_tick last_delay;
+} stats = {
+    .mutex = PTHREAD_MUTEX_INITIALIZER,
+};
 
 static void *
 get_nswindow(SDL_Window *window) {
@@ -189,6 +251,66 @@ zoom(struct sc_screen *screen) {
     get_frame(window, &zoomed);
 }
 
+bool
+sc_app_helper_reorient(struct sc_size content, uint16_t *width,
+                       uint16_t *height) {
+    if (!*width || !*height
+            || (*width > *height) == (content.width > content.height)) {
+        return false;
+    }
+    uint16_t w = *width;
+    *width = *height;
+    *height = w;
+    return true;
+}
+
+void
+sc_app_helper_fit_window(struct sc_screen *screen) {
+    SDL_Rect frame;
+    if (get_frame(screen->window, &frame)) {
+        set_window_width(screen, frame.w, true);
+    }
+}
+
+// Redraw the window (sc_screen_render() is private)
+static void
+render(struct sc_screen *screen) {
+    SDL_Event event = {
+        .window = {
+            .type = SDL_EVENT_WINDOW_EXPOSED,
+            .windowID = SDL_GetWindowID(screen->window),
+        },
+    };
+    sc_screen_handle_event(screen, &event);
+}
+
+// Show the deferred window, in front, exactly at its frame (set at its
+// creation, and when the stream opened)
+static void
+show(struct sc_screen *screen, bool key) {
+    if (!defer_show) {
+        return;
+    }
+    defer_show = false;
+    if (!screen->window_shown) {
+        // The stream is not open yet: it shows the window as usual
+        return;
+    }
+    if (key) {
+        sc_macos_app_helper_activate();
+    }
+    // Without activation, SDL only orders the window in
+    SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, key ? "1" : "0");
+    sc_sdl_show_window(screen->window);
+    SDL_ResetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN);
+    void *nswindow = get_nswindow(screen->window);
+    if (nswindow) {
+        // In front of the windows of other apps (the previous mirror's)
+        sc_macos_app_helper_order_front(nswindow);
+    }
+    render(screen);
+}
+
 void
 sc_app_helper_run(struct sc_input_manager *im, enum sc_app_command command) {
     struct sc_screen *screen = im->screen;
@@ -197,6 +319,11 @@ sc_app_helper_run(struct sc_input_manager *im, enum sc_app_command command) {
         case SC_APP_COMMAND_IGNORE:
             return;
         case SC_APP_COMMAND_QUIT:
+            // A swap quits the old mirror whatever the mouse does: the
+            // release must reach the device before the controller stops
+            if (sc_input_manager_release_buttons(im)) {
+                SDL_Delay(50);
+            }
             sc_push_event(SDL_EVENT_QUIT);
             return;
         case SC_APP_COMMAND_HIDE:
@@ -264,8 +391,20 @@ sc_app_helper_run(struct sc_input_manager *im, enum sc_app_command command) {
             }
             return;
         case SC_APP_COMMAND_FULLSCREEN:
+            // While deferred, the window enters full screen as it shows
             if (screen->video) {
                 sc_screen_toggle_fullscreen(screen);
+            }
+            return;
+        case SC_APP_COMMAND_SHOW:
+        case SC_APP_COMMAND_SHOW_KEY:
+            show(screen, command == SC_APP_COMMAND_SHOW_KEY);
+            return;
+        case SC_APP_COMMAND_HOLD:
+            if (has_frame && !screen->disconnected) {
+                // The server may still run: release a press while it can
+                sc_input_manager_release_buttons(im);
+                sc_push_event(SC_EVENT_DEVICE_DISCONNECTED);
             }
             return;
         default:
@@ -280,12 +419,65 @@ run_command(void *userdata) {
     sc_app_helper_run(app_im, command);
 }
 
+// Hand the activation to another process (a new scrcpy, by its pid): since
+// macOS 14, an app activates only if the active app yields to it
+static void
+run_yield_to(void *userdata) {
+    pid_t pid = (pid_t) (intptr_t) userdata;
+    sc_macos_app_helper_yield_to(pid);
+    sc_app_helper_print("yielded");
+}
+
+// Move the window to a frame (as "[scrcpy-app] window" prints it), before
+// "show": Scrcpy.app swaps it in where the previous mirror's window is now
+static void
+run_frame(void *userdata) {
+    SDL_Rect *frame = userdata;
+    set_frame(app_im->screen->window, frame);
+    free(frame);
+}
+
+// Name the window: a held one says why it still waits
+static void
+run_title(void *userdata) {
+    char *title = userdata;
+    SDL_SetWindowTitle(app_im->screen->window, title);
+    free(title);
+}
+
 static int
 read_commands(void *userdata) {
     (void) userdata;
     char line[256];
     while (fgets(line, sizeof(line), stdin)) {
         line[strcspn(line, "\r\n")] = '\0';
+        char *end;
+        if (!strncmp(line, "yield-to ", 9)) {
+            long pid = strtol(line + 9, &end, 10);
+            if (pid > 0 && !*end) {
+                sc_run_on_main_thread(run_yield_to, (void *) (intptr_t) pid,
+                                      false);
+                continue;
+            }
+        }
+        if (!strncmp(line, "title ", 6)) {
+            char *title = strdup(line + 6);
+            if (title) {
+                sc_run_on_main_thread(run_title, title, false);
+            }
+            continue;
+        }
+        SDL_Rect f;
+        char c;
+        if (sscanf(line, "frame %d %d %d %d%c", &f.x, &f.y, &f.w, &f.h, &c) == 4
+                && f.w > 0 && f.h > 0) {
+            SDL_Rect *frame = malloc(sizeof(*frame));
+            if (frame) {
+                *frame = f;
+                sc_run_on_main_thread(run_frame, frame, false);
+            }
+            continue;
+        }
         enum sc_app_command command = SC_APP_COMMAND_NONE;
         for (size_t i = 0; i < ARRAY_LEN(line_commands); ++i) {
             if (!strcmp(line, line_commands[i].line)) {
@@ -305,6 +497,12 @@ read_commands(void *userdata) {
 void
 sc_app_helper_start(struct sc_input_manager *im) {
     app_im = im;
+    const char *defer = getenv("SCRCPY_APP_DEFER_SHOW");
+    defer_show = defer && !strcmp(defer, "1");
+    const char *snapshot = getenv("SCRCPY_APP_SNAPSHOT");
+    if (snapshot && *snapshot) {
+        snapshot_fd = open(snapshot, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    }
     sc_thread thread;
     if (!sc_thread_create(&thread, read_commands, "scrcpy-app", NULL)) {
         LOGW("Could not read Scrcpy.app commands");
@@ -392,6 +590,8 @@ sc_app_helper_handle_event(SDL_Window *window, const SDL_Event *event) {
     if (event->type == SDL_EVENT_WINDOW_SHOWN && !shown) {
         shown = true;
         sc_app_helper_print("shown");
+        // Where it opened (sc_app_helper_reorient() may have changed it)
+        print_frame(window);
     }
     // For the Window menu's Minimize. Not every event comes here (not
     // SDL_EVENT_WINDOW_RESTORED): check the flag on any event
@@ -424,4 +624,229 @@ void
 sc_app_helper_print(const char *request) {
     printf("[scrcpy-app] %s\n", request);
     fflush(stdout);
+}
+
+static void
+on_parent_exit(void) {
+    LOGI("Scrcpy.app exited");
+    sc_push_event(SDL_EVENT_QUIT);
+}
+
+void
+sc_app_helper_watch_parent(void) {
+    sc_macos_app_helper_watch_parent(on_parent_exit);
+}
+
+bool
+sc_app_helper_defers_show(void) {
+    return defer_show;
+}
+
+// Keep the picture for Scrcpy.app (SCRCPY_APP_SNAPSHOT), which shows it if
+// scrcpy crashes: three native uint32_t (width, height and bytes per row),
+// then the rows of pixels in BGRA (SDL_PIXELFORMAT_ARGB8888), rewritten in
+// place (it mostly stays in the page cache)
+static void
+write_snapshot(void *userdata) {
+    (void) userdata;
+    struct sc_screen *screen = app_im->screen;
+    SDL_Renderer *renderer = screen->renderer;
+    SDL_Texture *texture = sc_texture_get(&screen->tex);
+    struct sc_size size = sc_texture_get_frame_size(&screen->tex);
+    if (!texture || !size.width || !size.height || defer_show
+            || screen->im.disconnected) {
+        return;
+    }
+    uint32_t edge = MAX(size.width, size.height);
+    int w = (uint32_t) size.width * MIN(edge, SNAPSHOT_MAX) / edge;
+    int h = (uint32_t) size.height * MIN(edge, SNAPSHOT_MAX) / edge;
+    static SDL_Texture *target;
+    if (!target || target->w != w || target->h != h) {
+        SDL_DestroyTexture(target);
+        target = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+                                   SDL_TEXTUREACCESS_TARGET, w, h);
+        if (!target) {
+            return;
+        }
+    }
+    SDL_FRect src = {0, 0, size.width, size.height};
+    SDL_SetRenderTarget(renderer, target);
+    SDL_RenderTexture(renderer, texture, &src, NULL);
+    SDL_Surface *surface = SDL_RenderReadPixels(renderer, NULL);
+    SDL_SetRenderTarget(renderer, NULL);
+    if (surface && surface->format != SDL_PIXELFORMAT_ARGB8888) {
+        SDL_Surface *converted =
+            SDL_ConvertSurface(surface, SDL_PIXELFORMAT_ARGB8888);
+        SDL_DestroySurface(surface);
+        surface = converted;
+    }
+    if (!surface) {
+        return;
+    }
+    uint32_t header[3] = {surface->w, surface->h, surface->pitch};
+    pwrite(snapshot_fd, header, sizeof(header), 0);
+    pwrite(snapshot_fd, surface->pixels, (size_t) surface->pitch * surface->h,
+           sizeof(header));
+    SDL_DestroySurface(surface);
+}
+
+static uint32_t
+print_stats(void *userdata, SDL_TimerID timer, uint32_t interval) {
+    (void) userdata;
+    (void) timer;
+    pthread_mutex_lock(&stats.mutex);
+    if (stats.offset_count) {
+        stats.mins[stats.min_index] = stats.second_min;
+        stats.min_index = (stats.min_index + 1) % STATS_WINDOW_S;
+        if (stats.min_count < STATS_WINDOW_S) {
+            ++stats.min_count;
+        }
+        sc_tick min = stats.second_min;
+        for (unsigned i = 0; i < stats.min_count; ++i) {
+            if (stats.mins[i] < min) {
+                min = stats.mins[i];
+            }
+        }
+        stats.last_delay = stats.offset_sum / stats.offset_count - min;
+    }
+    printf("[scrcpy-app] stats fps=%" PRIu32 " kbps=%" PRIu64 " skipped=%"
+           PRIu32 " delay_ms=%" PRId64 "\n", stats.rendered,
+           stats.bytes * 8 / 1000, stats.skipped,
+           (int64_t) SC_TICK_TO_MS(stats.last_delay));
+    fflush(stdout);
+    if (snapshot_fd != -1) {
+        uint64_t now = SDL_GetTicks();
+        if (stats.rendered && !snapshot_stale_since) {
+            snapshot_stale_since = now;
+        }
+        // The first picture at once, then once it settled or went on
+        // changing for SNAPSHOT_EVERY_MS
+        if (snapshot_stale_since && (!snapshot_written || !stats.rendered
+                || now - snapshot_stale_since >= SNAPSHOT_EVERY_MS)) {
+            snapshot_stale_since = 0;
+            snapshot_written = true;
+            sc_run_on_main_thread(write_snapshot, NULL, false);
+        }
+    }
+    stats.rendered = 0;
+    stats.skipped = 0;
+    stats.bytes = 0;
+    stats.offset_sum = 0;
+    stats.offset_count = 0;
+    pthread_mutex_unlock(&stats.mutex);
+    return interval;
+}
+
+void
+sc_app_helper_on_frame(struct sc_screen *screen) {
+    pthread_mutex_lock(&stats.mutex);
+    ++stats.rendered;
+    pthread_mutex_unlock(&stats.mutex);
+    if (has_frame) {
+        return;
+    }
+    has_frame = true;
+    printf("[scrcpy-app] frame %" PRIu16 "x%" PRIu16 "\n",
+           screen->frame_size.width, screen->frame_size.height);
+    fflush(stdout);
+    // Count from the first frame
+    pthread_mutex_lock(&stats.mutex);
+    stats.rendered = 1;
+    stats.skipped = 0;
+    stats.bytes = 0;
+    stats.timer = SDL_AddTimer(1000, print_stats, NULL);
+    pthread_mutex_unlock(&stats.mutex);
+}
+
+void
+sc_app_helper_on_frame_skipped(void) {
+    pthread_mutex_lock(&stats.mutex);
+    ++stats.skipped;
+    pthread_mutex_unlock(&stats.mutex);
+}
+
+void
+sc_app_helper_on_video_packet(size_t size, int64_t pts) {
+    sc_tick now = sc_tick_now();
+    pthread_mutex_lock(&stats.mutex);
+    // With its header
+    stats.bytes += size + 12;
+    if (pts >= 0) {
+        sc_tick offset = now - pts;
+        if (!stats.offset_count || offset < stats.second_min) {
+            stats.second_min = offset;
+        }
+        stats.offset_sum += offset;
+        ++stats.offset_count;
+    }
+    pthread_mutex_unlock(&stats.mutex);
+}
+
+static void
+set_brightness(struct sc_screen *screen, uint8_t value) {
+    SDL_Texture *texture = sc_texture_get(&screen->tex);
+    if (texture) {
+        SDL_SetTextureColorMod(texture, value, value, value);
+        render(screen);
+    }
+}
+
+void
+sc_app_helper_hold(struct sc_screen *screen) {
+    if (!has_frame || defer_show || !screen->window_shown) {
+        return;
+    }
+
+    pthread_mutex_lock(&stats.mutex);
+    if (stats.timer) {
+        SDL_RemoveTimer(stats.timer);
+        stats.timer = 0;
+    }
+    pthread_mutex_unlock(&stats.mutex);
+
+    // Send nothing to the device anymore (also after a demuxer error)
+    screen->im.disconnected = true;
+    sc_app_helper_print("disconnected");
+
+    uint64_t start = SDL_GetTicks();
+    bool faded = false;
+    for (;;) {
+        int32_t timeout = -1;
+        if (!faded) {
+            uint64_t elapsed = SDL_GetTicks() - start;
+            if (elapsed < HOLD_GRACE_MS) {
+                timeout = HOLD_GRACE_MS - elapsed;
+            } else {
+                uint64_t t = MIN(elapsed - HOLD_GRACE_MS, HOLD_FADE_MS);
+                set_brightness(screen, 255 - (255 - HOLD_BRIGHTNESS) * t
+                                           / HOLD_FADE_MS);
+                faded = t == HOLD_FADE_MS;
+                timeout = faded ? -1 : 16;
+            }
+        }
+
+        SDL_Event event;
+        if (!SDL_WaitEventTimeout(&event, timeout)) {
+            if (timeout < 0) {
+                LOGE("SDL_WaitEvent() error: %s", SDL_GetError());
+                return;
+            }
+            continue;
+        }
+        switch (event.type) {
+            case SDL_EVENT_QUIT:
+                LOGD("User requested to quit");
+                // Not a crash: Scrcpy.app quits too
+                sc_app_helper_print("closed");
+                return;
+            case SC_EVENT_OPEN_WINDOW:
+                free(event.user.data1);
+                break;
+            default:
+                // The window's events, not the stream's
+                if (event.type < SDL_EVENT_USER) {
+                    sc_screen_handle_event(screen, &event);
+                }
+        }
+    }
 }

@@ -2,6 +2,7 @@
 #define SC_MACOS_APP_HELPER_H
 
 #include <stdbool.h>
+#include <sys/types.h>
 
 // Whether scrcpy runs as a helper of Scrcpy.app (SCRCPY_APP_HELPER=1)
 bool
@@ -25,6 +26,25 @@ sc_macos_app_helper_setup_window(void *nswindow);
 // menu bar would stay that app's. Scrcpy.app then hands the keyboard back.
 void
 sc_macos_app_helper_activate_parent(void);
+
+// Activate scrcpy (since macOS 14, only if the active app yielded to it)
+void
+sc_macos_app_helper_activate(void);
+
+// Hand the activation to the process pid, if scrcpy is the active app
+void
+sc_macos_app_helper_yield_to(pid_t pid);
+
+// Order the window (an NSWindow) in front, even if scrcpy is not active. Full
+// screen and not active, it goes back to the normal level: SDL puts it above
+// the menu bar as it enters full screen, and again only while it has the
+// keyboard
+void
+sc_macos_app_helper_order_front(void *nswindow);
+
+// Call on_exit (on another thread) once the parent process has exited
+void
+sc_macos_app_helper_watch_parent(void (*on_exit)(void));
 
 // Get the frame of the window's content (an NSWindow), in SDL's coordinates
 // (points, from the top left of the main display)
